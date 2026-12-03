@@ -74,8 +74,8 @@ flowchart LR
 ### 1. 获取代码
 
 ```bash
-git clone https://github.com/tabew/Claude-code-.git
-cd Claude-code-
+git clone https://github.com/tabew/ccah.git
+cd ccah
 ```
 
 ### 2. 复制示例配置，填入自己的 Key
