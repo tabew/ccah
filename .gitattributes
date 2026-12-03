@@ -1,0 +1,14 @@
+# GBK-encoded Windows batch files: keep bytes exactly as-is.
+# Git must not touch line endings here, or cmd.exe will show mojibake.
+*.bat -text
+*.cmd -text
+
+# Everything else uses LF in the repository.
+*.py    text eol=lf
+*.md    text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.json  text eol=lf
+*.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf

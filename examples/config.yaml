@@ -1,0 +1,35 @@
+# LiteLLM proxy: Claude Code (Anthropic /v1/messages) -> OpenAI /v1/chat/completions
+# Copy this file to ./config.yaml and replace the placeholders below.
+#
+# NOTE: keep this file ASCII-only. LiteLLM reads it with the system locale
+# encoding (GBK on Chinese Windows); any non-ASCII byte breaks startup.
+
+model_list:
+  # ---- provider 1: OpenAI-compatible upstream ----
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_base: https://api.example.com/v1
+      api_key: sk-REPLACE_WITH_YOUR_KEY
+
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_base: https://api.example.com/v1
+      api_key: sk-REPLACE_WITH_YOUR_KEY
+
+  # ---- provider 2: another upstream, different key, "tab" alias prefix ----
+  - model_name: tab-deepseek-chat
+    litellm_params:
+      model: openai/deepseek-chat
+      api_base: https://another.example.com/v1
+      api_key: sk-ANOTHER_KEY
+
+litellm_settings:
+  drop_params: true
+  turn_off_message_logging: true
+  num_retries: 1
+  request_timeout: 600
+
+general_settings:
+  master_key: sk-local-proxy

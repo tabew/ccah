@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AI 配置器 —— 在窗口里配置 Claude Code 的 AI 后端。
+
+两个模式，互相独立：
+  Claude 直连模式：claude 命令用，目标服务需支持 Anthropic /v1/messages
+  OpenAI 兼容模式：claude-gpt 命令用，可配多个服务商，经本机 LiteLLM 代理转换协议
+
+写入位置（全部相对于本脚本所在目录）：
+  %USERPROFILE%\\.claude\\settings.json
+  ./config.yaml  +  ./cfg/settings.json
+
+启动方式见同目录 配置AI.bat（必须用带 tkinter 的 Python）
+"""
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+# Windows 高 DPI：让文字清晰（必须在创建任何窗口之前调用）
+try:
+    import ctypes
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    _hdc = ctypes.windll.user32.GetDC(0)
+    SCALE = ctypes.windll.gdi32.GetDeviceCaps(_hdc, 88) / 96.0
+    ctypes.windll.user32.ReleaseDC(0, _hdc)
+except Exception:
+    SCALE = 1.0
+
+HOME = Path(os.path.expanduser("~"))
+CLAUDE_SETTINGS = HOME / ".claude" / "settings.json"
+
+PROXY_DIR = Path(__file__).resolve().parent
+PROXY_CONFIG = PROXY_DIR / "config.yaml"
+PROXY_SETTINGS = PROXY_DIR / "cfg" / "settings.json"
+PROXY_URL = "http://127.0.0.1:4000"
+PROXY_MASTER_KEY = "sk-local-proxy"
+
+FONT       = ("Microsoft YaHei UI", 10)
+FONT_SM    = ("Microsoft YaHei UI", 9)
+FONT_TITLE = ("Microsoft YaHei UI", 15, "bold")
+FONT_CARD  = ("Microsoft YaHei UI", 10, "bold")
+FONT_MONO  = ("Consolas", 10)
+
+# ---- 深色主题配色（clam 主题可完整自定义，vista 不行）----
+BG       = "#1b1d2a"   # 窗口底色
+SURFACE  = "#232638"   # 卡片
+SURFACE2 = "#2b2f45"   # 输入框 / 表头
+BORDER   = "#3a3f5c"   # 边框 / 分隔线
+TEXT     = "#e9ebf5"   # 主文字
+MUTED    = "#959cba"   # 次要文字
+ACCENT   = "#7c8cff"   # 主强调色
+ACCENT_D = "#5b6bf0"   # 按下 / 选中
+GOOD     = "#4ade80"
+BAD      = "#f87171"
+WARN     = "#fbbf24"
+
+# ============================================================ 通用工具
+
+def norm_url(base: str, path: str) -> str:
+    base = (base or "").strip().rstrip("/")
+    path = path.lstrip("/")
+    return f"{base}/{path}" if base.lower().endswith("/v1") else f"{base}/v1/{path}"
+
+
+def http_post(url, headers, payload, timeout=45):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except Exception as e:
+        return 0, f"{type(e).__name__}: {e}"
+
+
+def http_get(url, headers, timeout=30):
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except Exception as e:
+        return 0, f"{type(e).__name__}: {e}"
+
+
+def extract_text(body: str) -> str:
+    try:
+        d = json.loads(body)
+    except Exception:
+        return body[:200]
+    if isinstance(d, dict):
+        if "error" in d:
+            err = d["error"]
+            return "[错误] " + (err.get("message") if isinstance(err, dict) else str(err))
+        if d.get("type") == "message":
+            return "".join(b.get("text", "") for b in d.get("content", []) if isinstance(b, dict)).strip() or "(空)"
+        if "choices" in d:
+            ch = d["choices"][0].get("message", {})
+            return (ch.get("content") or "").strip() or "(空)"
+    return body[:200]
+
+
+def alias_of(model: str, prefix: str) -> str:
+    prefix = (prefix or "").strip().strip("-")
+    return f"{prefix}-{model}" if prefix else model
+
+
+# ============================================================ Claude 直连配置
+
+def load_claude_settings() -> dict:
+    if CLAUDE_SETTINGS.exists():
+        try:
+            return json.loads(CLAUDE_SETTINGS.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def build_claude_settings(old, base, key, model, opus, sonnet, haiku) -> dict:
+    env = dict(old.get("env") or {})
+    model = model.strip()
+    env.update({
+        "ANTHROPIC_BASE_URL": base.strip().rstrip("/"),
+        "ANTHROPIC_AUTH_TOKEN": key.strip(),
+        "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": opus.strip() or model,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": sonnet.strip() or model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": haiku.strip() or model,
+        "ANTHROPIC_SMALL_FAST_MODEL": haiku.strip() or model,
+        "API_TIMEOUT_MS": "600000",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    })
+    out = dict(old)
+    out["env"] = env
+    out["model"] = model
+    out.setdefault("theme", "dark")
+    return out
+
+
+# ============================================================ 代理配置（多服务商）
+
+YAML_HEADER = """\
+# LiteLLM proxy: Claude Code (Anthropic /v1/messages) -> OpenAI /v1/chat/completions
+# Listens on 127.0.0.1:4000 only, started by claude-gpt.cmd.
+#
+# Generated by AI Configurator. You can also edit this file by hand.
+# Each provider group = one upstream (api_base + api_key), with several models.
+#   model_name = alias you type:  claude-gpt <alias>
+#   model      = openai/<real upstream model id>
+#
+# NOTE: keep this file ASCII-only. LiteLLM reads it with the system locale
+# encoding (GBK on Chinese Windows); any non-ASCII byte breaks startup.
+"""
+
+
+def _yaml_value(s: str, key: str) -> str:
+    """取出 'key: value' 里的 value，并去掉行尾注释。"""
+    v = s.split(":", 1)[1] if ":" in s else ""
+    if "#" in v:
+        v = v.split("#", 1)[0]
+    return v.strip()
+
+
+def load_proxy_providers() -> (list, list, str):
+    """返回 (服务商列表, 未能识别的配置项, 默认模型别名)。"""
+    providers, unknown = [], []
+    default_alias = ""
+    if not PROXY_CONFIG.exists():
+        return providers, unknown, default_alias
+
+    text = PROXY_CONFIG.read_text(encoding="utf-8", errors="replace")
+    entries, cur = [], None
+    in_models = False
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not line.startswith((" ", "\t")):
+            in_models = s.startswith("model_list:")
+            continue
+        if not in_models:
+            continue  # litellm_settings / general_settings 由程序重新生成
+        if s.startswith("- model_name:"):
+            cur = {"alias": _yaml_value(s[2:], "model_name"), "model": "", "base": "", "key": ""}
+            entries.append(cur)
+        elif cur is None:
+            continue
+        elif s.startswith("model:"):
+            cur["model"] = _yaml_value(s, "model")
+        elif s.startswith("api_base:"):
+            cur["base"] = _yaml_value(s, "api_base")
+        elif s.startswith("api_key:"):
+            cur["key"] = _yaml_value(s, "api_key")
+        elif s != "litellm_params:":
+            unknown.append(s)
+
+    # 按 (base, key) 归组；前缀由 别名 反推
+    groups = {}
+    order = []
+    for e in entries:
+        model = e["model"]
+        if model.startswith("openai/"):
+            model = model[len("openai/"):]
+        alias = e["alias"] or model
+        prefix = ""
+        if alias != model and alias.endswith("-" + model):
+            prefix = alias[: -len(model) - 1]
+        gk = (e["base"], e["key"])
+        if gk not in groups:
+            groups[gk] = {"base": e["base"], "key": e["key"], "prefix": prefix, "models": []}
+            order.append(gk)
+        groups[gk]["models"].append(model)
+    providers = [groups[k] for k in order]
+
+    if PROXY_SETTINGS.exists():
+        try:
+            d = json.loads(PROXY_SETTINGS.read_text(encoding="utf-8"))
+            default_alias = (d.get("env") or {}).get("ANTHROPIC_MODEL", "")
+        except Exception:
+            pass
+    return providers, unknown, default_alias
+
+
+def build_proxy_yaml(providers, default_alias) -> str:
+    lines = [YAML_HEADER, "", "model_list:"]
+    for i, p in enumerate(providers):
+        base = p["base"].strip().rstrip("/")
+        prefix = p["prefix"].strip().strip("-")
+        lines.append("")
+        lines.append(f"  # ---- provider {i + 1}: {base} ----")
+        for m in p["models"]:
+            alias = alias_of(m, prefix)
+            mark = "   # default" if alias == default_alias else ""
+            lines += [
+                f"  - model_name: {alias}{mark}",
+                "    litellm_params:",
+                f"      model: openai/{m}",
+                f"      api_base: {base}",
+                f"      api_key: {p['key'].strip()}",
+            ]
+    lines += [
+        "",
+        "litellm_settings:",
+        "  drop_params: true",
+        "  turn_off_message_logging: true",
+        "  num_retries: 1",
+        "  request_timeout: 600",
+        "",
+        "general_settings:",
+        f"  master_key: {PROXY_MASTER_KEY}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_proxy_settings(old, model_alias) -> dict:
+    env = dict(old.get("env") or {})
+    env.update({
+        "ANTHROPIC_BASE_URL": PROXY_URL,
+        "ANTHROPIC_AUTH_TOKEN": PROXY_MASTER_KEY,
+        "ANTHROPIC_MODEL": model_alias,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model_alias,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model_alias,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model_alias,
+        "ANTHROPIC_SMALL_FAST_MODEL": model_alias,
+        "API_TIMEOUT_MS": "600000",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    })
+    out = dict(old)
+    out["env"] = env
+    out["model"] = model_alias
+    out.setdefault("theme", "dark")
+    return out
+
+
+# ============================================================ 窗口
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("AI 配置器  ·  Claude Code 后端设置")
+        self.geometry(f"{int(960 * SCALE)}x{int(700 * SCALE)}")
+        self.minsize(int(880 * SCALE), int(620 * SCALE))
+        self.configure(bg=BG)
+
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")   # vista 由系统绘制，颜色改不动；clam 可完全自定义
+        except tk.TclError:
+            pass
+
+        style.configure(".", font=FONT, background=BG, foreground=TEXT)
+        style.configure("TFrame", background=BG)
+        style.configure("TLabel", background=BG, foreground=TEXT)
+        style.configure("Card.TFrame", background=SURFACE)
+        style.configure("Card.TLabel", background=SURFACE, foreground=TEXT)
+        style.configure("Title.TLabel", background=BG, foreground=TEXT, font=FONT_TITLE)
+        style.configure("Hint.TLabel", background=BG, foreground=MUTED, font=FONT_SM)
+        style.configure("CardHint.TLabel", background=SURFACE, foreground=MUTED, font=FONT_SM)
+        style.configure("CardTitle.TLabel", background=SURFACE, foreground=ACCENT, font=FONT_CARD)
+
+        style.configure("TEntry", fieldbackground=SURFACE2, foreground=TEXT,
+                        insertcolor=TEXT, bordercolor=BORDER, lightcolor=BORDER,
+                        darkcolor=BORDER, padding=7, relief="flat")
+        style.map("TEntry", bordercolor=[("focus", ACCENT)],
+                  fieldbackground=[("focus", SURFACE2)])
+        style.configure("TCombobox", fieldbackground=SURFACE2, background=SURFACE2,
+                        foreground=TEXT, arrowcolor=MUTED, bordercolor=BORDER,
+                        lightcolor=BORDER, darkcolor=BORDER, padding=6, relief="flat")
+        style.map("TCombobox", fieldbackground=[("readonly", SURFACE2)],
+                  bordercolor=[("focus", ACCENT)])
+
+        style.configure("TButton", background=SURFACE2, foreground=TEXT,
+                        bordercolor=BORDER, lightcolor=SURFACE2, darkcolor=SURFACE2,
+                        padding=(14, 7), relief="flat", font=FONT_SM)
+        style.map("TButton",
+                  background=[("active", BORDER), ("pressed", ACCENT_D)],
+                  foreground=[("active", TEXT), ("pressed", "#ffffff")])
+        style.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
+                        bordercolor=ACCENT, padding=(18, 7),
+                        font=("Microsoft YaHei UI", 9, "bold"))
+        style.map("Accent.TButton",
+                  background=[("active", ACCENT_D), ("pressed", ACCENT_D)],
+                  foreground=[("active", "#ffffff")])
+
+        style.configure("TCheckbutton", background=BG, foreground=MUTED, font=FONT_SM)
+        style.configure("Card.TCheckbutton", background=SURFACE, foreground=MUTED,
+                        indicatorcolor=SURFACE2, indicatorrelief="flat",
+                        bordercolor=BORDER, font=FONT_SM, padding=(4, 2))
+        style.map("Card.TCheckbutton", foreground=[("active", TEXT)])
+
+        style.configure("TNotebook", background=BG, bordercolor=BORDER,
+                        borderwidth=0, tabmargins=(0, 8, 0, 0))
+        style.configure("TNotebook.Tab", background=BG, foreground=MUTED,
+                        padding=(20, 10), borderwidth=0, font=FONT_SM)
+        style.map("TNotebook.Tab",
+                  background=[("selected", SURFACE2), ("active", SURFACE)],
+                  foreground=[("selected", TEXT), ("active", TEXT)])
+
+        style.configure("Treeview", background=SURFACE, fieldbackground=SURFACE,
+                        foreground=TEXT, bordercolor=BORDER, rowheight=28,
+                        font=FONT_SM, relief="flat")
+        style.configure("Treeview.Heading", background=SURFACE2, foreground=MUTED,
+                        font=FONT_SM, relief="flat", padding=(8, 7))
+        style.map("Treeview", background=[("selected", ACCENT_D)],
+                  foreground=[("selected", "#ffffff")])
+        style.map("Treeview.Heading", background=[("active", BORDER)])
+        style.configure("TSeparator", background=BORDER)
+        style.configure("TScrollbar", background=SURFACE2, troughcolor=BG,
+                        bordercolor=BG, arrowcolor=MUTED, relief="flat")
+
+        self.q = queue.Queue()
+        self.providers = []
+        self.unknown_cfg = []
+        self.current = None
+        self._loading = False
+
+        self._build_ui()
+        self._load_all()
+        self.after(120, self._drain)
+
+    # ---------------- 骨架
+    def _build_ui(self):
+        # ---- 顶栏：左侧色条 + 标题 + 右上状态胶囊 ----
+        head = tk.Frame(self, bg=BG, padx=22, pady=12)
+        head.pack(fill="x")
+        tk.Frame(head, bg=ACCENT, width=4).pack(side="left", fill="y", padx=(0, 12))
+        txt = tk.Frame(head, bg=BG)
+        txt.pack(side="left", fill="x", expand=True)
+        tk.Label(txt, text="AI 配置器", bg=BG, fg=TEXT, font=FONT_TITLE,
+                 anchor="w").pack(fill="x")
+        tk.Label(txt, text="Claude Code 后端设置   ·   两个模式互相独立，保存后新开的会话生效",
+                 bg=BG, fg=MUTED, font=FONT_SM, anchor="w").pack(fill="x", pady=(3, 0))
+        self.head_status = tk.Label(head, text="● 已就绪", bg=SURFACE, fg=GOOD,
+                                    font=FONT_SM, padx=12, pady=5)
+        self.head_status.pack(side="right")
+
+        # ---- 底栏：先 pack 占住底部，窗口偏小时也不会被挤压消失 ----
+        bar = tk.Frame(self, bg=BG, padx=22, pady=10)
+        bar.pack(fill="x", side="bottom")
+        self.dot = tk.Label(bar, text="●", bg=BG, fg=GOOD, font=("Segoe UI", 11))
+        self.dot.pack(side="left", padx=(0, 7))
+        self.status = tk.Label(bar, text="就绪", bg=BG, fg=MUTED, font=FONT_SM)
+        self.status.pack(side="left")
+
+        ttk.Button(bar, text="保存全部", style="Accent.TButton",
+                   command=self._save_all).pack(side="right")
+        ttk.Button(bar, text="启动 claude", command=lambda: self._launch("claude")).pack(side="right", padx=8)
+        ttk.Button(bar, text="启动 claude-gpt", command=lambda: self._launch("claude-gpt")).pack(side="right", padx=8)
+        ttk.Button(bar, text="重新加载", command=self._load_all).pack(side="right", padx=8)
+        ttk.Button(bar, text="退出", command=self.destroy).pack(side="right", padx=8)
+
+        # ---- 标签页（最后 pack，空间不足时压缩的是它，而不是状态栏）----
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=22, pady=(0, 4))
+        self._tab_claude()
+        self._tab_proxy()
+
+    def _card(self, parent, title=None):
+        """深色卡片：1px 边框 + 可选小标题，返回 (外框, 内容容器)。
+
+        标题与内容分处两层，避免调用方混用 pack / grid 时冲突。
+        """
+        outer = tk.Frame(parent, bg=BORDER)
+        inner = tk.Frame(outer, bg=SURFACE)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        if title:
+            tk.Label(inner, text=title, bg=SURFACE, fg=ACCENT, font=FONT_CARD,
+                     anchor="w").pack(fill="x", padx=16, pady=(9, 0))
+        body = tk.Frame(inner, bg=SURFACE, padx=16, pady=9)
+        body.pack(fill="both", expand=True)
+        return outer, body
+
+    def _row(self, parent, r, label, hint, secret=False):
+        tk.Label(parent, text=label, bg=SURFACE, fg=TEXT, font=FONT_SM,
+                 anchor="w").grid(row=r, column=0, sticky="w", pady=4, padx=(0, 14))
+        var = tk.StringVar()
+        ent = ttk.Entry(parent, textvariable=var, font=FONT, show="*" if secret else "")
+        ent.grid(row=r, column=1, sticky="ew", pady=4)
+        holder = tk.Frame(parent, bg=SURFACE)
+        holder.grid(row=r, column=2, sticky="w", padx=(10, 0))
+        tk.Label(holder, text=hint, bg=SURFACE, fg=MUTED, font=FONT_SM).pack(side="left")
+        if secret:
+            show = tk.BooleanVar()
+            ttk.Checkbutton(holder, text="显示", style="Card.TCheckbutton", variable=show,
+                            command=lambda: ent.config(show="" if show.get() else "*")).pack(side="left", padx=6)
+        return var
+
+    # ---------------- Claude 直连页
+    def _tab_claude(self):
+        f = ttk.Frame(self.nb, padding=(6, 12))
+        self.nb.add(f, text="  ①  Claude 直连 · Anthropic 协议  ")
+        f.columnconfigure(0, weight=1)
+
+        tk.Label(f, text="适用于官方 Claude 或支持 /v1/messages 的中转。保存后终端里的 claude 命令使用这里的设置。",
+                 bg=BG, fg=MUTED, font=FONT_SM, anchor="w", justify="left").pack(
+            fill="x", padx=6, pady=(0, 12))
+
+        c1, a = self._card(f, "连接设置")
+        c1.pack(fill="x", padx=6)
+        a.columnconfigure(1, weight=1)
+        self.c_base = self._row(a, 0, "接口地址", "不带 /v1 也可")
+        self.c_key = self._row(a, 1, "API Key", "通常 sk- 开头", secret=True)
+        self.c_model = self._row(a, 2, "默认模型", "直接敲 claude 时用")
+
+        c2, b = self._card(f, "模型档位映射")
+        c2.pack(fill="x", padx=6, pady=(9, 0))
+        b.columnconfigure(1, weight=1)
+        tk.Label(b, text="留空则跟随默认模型", bg=SURFACE, fg=MUTED, font=FONT_SM).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        self.c_opus = self._row(b, 1, "opus 档", "复杂推理")
+        self.c_sonnet = self._row(b, 2, "sonnet 档", "日常编码")
+        self.c_haiku = self._row(b, 3, "haiku 档", "快速小任务")
+
+        row = tk.Frame(f, bg=BG)
+        row.pack(fill="x", padx=6, pady=(9, 0))
+        ttk.Button(row, text="测试连接", command=self._test_claude).pack(side="left")
+        self.c_msg = tk.Label(row, text="", bg=BG, fg=MUTED, font=FONT_SM)
+        self.c_msg.pack(side="left", padx=12)
+
+        # 快速上手：填补留白，同时把两条命令的差异讲清楚
+        hc, hi = self._card(f, "快速上手")
+        hc.pack(fill="both", expand=True, padx=6, pady=(10, 2))
+        hi.columnconfigure(1, weight=1)
+        tips = [
+            ("claude", "直连模式，使用本页配置。改完点「保存全部」，新开终端即生效。"),
+            ("claude-gpt", "代理模式，使用第二页配置。会把 Anthropic 协议转成 OpenAI 协议。"),
+            ("--model", "临时换档：claude --model opus / claude-gpt --model gpt-6.1-sol"),
+            ("注意", "API Key 以明文存在配置文件里，不要把这个文件发给别人。"),
+        ]
+        for i, (k, v) in enumerate(tips):
+            tk.Label(hi, text=k, bg=SURFACE, fg=ACCENT, font=FONT_MONO,
+                     anchor="w").grid(row=i, column=0, sticky="w", pady=3, padx=(0, 16))
+            tk.Label(hi, text=v, bg=SURFACE, fg=MUTED, font=FONT_SM,
+                     anchor="w", justify="left").grid(row=i, column=1, sticky="w", pady=3)
+
+    # ---------------- 代理页：多服务商
+    def _tab_proxy(self):
+        f = ttk.Frame(self.nb, padding=(6, 12))
+        self.nb.add(f, text="  ②  OpenAI 兼容 · 多服务商  ")
+        f.columnconfigure(0, weight=1)
+
+        tk.Label(f, text="每个「服务商」= 一个上游地址 + 一个 Key，可挂多个模型。保存后 claude-gpt 经本机代理 127.0.0.1:4000 转发。",
+                 bg=BG, fg=MUTED, font=FONT_SM, anchor="w", justify="left").pack(
+            fill="x", padx=6, pady=(0, 12))
+
+        body = tk.Frame(f, bg=BG)
+        body.pack(fill="both", expand=True, padx=6)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        # 左：服务商列表
+        lc, li = self._card(body, "服务商")
+        lc.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        li.rowconfigure(0, weight=1)
+
+        tw = tk.Frame(li, bg=SURFACE)
+        tw.grid(row=0, column=0, sticky="nsew")
+        tw.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(tw, columns=("prefix", "host", "n"),
+                                 show="headings", height=14)
+        for c, w, h in (("prefix", 80, "前缀"), ("host", 180, "地址"), ("n", 62, "模型")):
+            self.tree.heading(c, text=h)
+            self.tree.column(c, width=w, anchor="w")
+        vs = ttk.Scrollbar(tw, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vs.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        lb = tk.Frame(li, bg=SURFACE)
+        lb.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        ttk.Button(lb, text="新增", width=7, command=self._add_provider).pack(side="left")
+        ttk.Button(lb, text="删除", width=7, command=self._del_provider).pack(side="left", padx=6)
+        ttk.Button(lb, text="更新", width=7, command=self._apply_editor).pack(side="left")
+
+        # 右：详情编辑
+        rc, ri = self._card(body, "服务商详情")
+        rc.grid(row=0, column=1, sticky="nsew")
+        ri.columnconfigure(1, weight=1)
+        ri.rowconfigure(3, weight=1)
+
+        tk.Label(ri, text="别名前缀", bg=SURFACE, fg=TEXT, font=FONT_SM, anchor="w").grid(
+            row=0, column=0, sticky="w", pady=6, padx=(0, 14))
+        self.p_prefix = tk.StringVar()
+        ttk.Entry(ri, textvariable=self.p_prefix, font=FONT).grid(row=0, column=1, sticky="ew", pady=6)
+        tk.Label(ri, text="可选，如 tab", bg=SURFACE, fg=MUTED, font=FONT_SM).grid(
+            row=0, column=2, sticky="w", padx=8)
+
+        tk.Label(ri, text="接口地址", bg=SURFACE, fg=TEXT, font=FONT_SM, anchor="w").grid(
+            row=1, column=0, sticky="w", pady=6, padx=(0, 14))
+        self.p_base = tk.StringVar()
+        ttk.Entry(ri, textvariable=self.p_base, font=FONT).grid(row=1, column=1, sticky="ew", pady=6)
+        tk.Label(ri, text="https://api.x.com/v1", bg=SURFACE, fg=MUTED, font=FONT_SM).grid(
+            row=1, column=2, sticky="w", padx=8)
+
+        tk.Label(ri, text="API Key", bg=SURFACE, fg=TEXT, font=FONT_SM, anchor="w").grid(
+            row=2, column=0, sticky="w", pady=6, padx=(0, 14))
+        self.p_key = tk.StringVar()
+        e = ttk.Entry(ri, textvariable=self.p_key, font=FONT, show="*")
+        e.grid(row=2, column=1, sticky="ew", pady=6)
+        show = tk.BooleanVar()
+        ttk.Checkbutton(ri, text="显示", style="Card.TCheckbutton", variable=show,
+                        command=lambda: e.config(show="" if show.get() else "*")).grid(
+            row=2, column=2, sticky="w", padx=8)
+
+        tk.Label(ri, text="模型列表", bg=SURFACE, fg=TEXT, font=FONT_SM, anchor="w").grid(
+            row=3, column=0, sticky="nw", pady=6, padx=(0, 14))
+        self.p_models = tk.Text(ri, height=7, font=FONT_MONO, wrap="none",
+                                bg=SURFACE2, fg=TEXT, insertbackground=ACCENT,
+                                selectbackground=ACCENT_D, selectforeground="#ffffff",
+                                relief="flat", bd=0, highlightthickness=1,
+                                highlightbackground=BORDER, highlightcolor=ACCENT,
+                                padx=10, pady=8)
+        self.p_models.grid(row=3, column=1, columnspan=2, sticky="nsew", pady=6)
+
+        row = tk.Frame(ri, bg=SURFACE)
+        row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Button(row, text="拉取模型列表", command=self._fetch_models).pack(side="left")
+        ttk.Button(row, text="测试连接", command=self._test_provider).pack(side="left", padx=6)
+        self.p_msg = tk.Label(row, text="", bg=SURFACE, fg=MUTED, font=FONT_SM)
+        self.p_msg.pack(side="left", padx=10)
+
+        # 底部：默认模型
+        sc, si = self._card(f)
+        sc.pack(fill="x", padx=6, pady=(12, 0))
+        tk.Label(si, text="claude-gpt 默认模型", bg=SURFACE, fg=TEXT, font=FONT_SM).pack(side="left")
+        self.p_default = ttk.Combobox(si, font=FONT, width=42, state="readonly")
+        self.p_default.pack(side="left", padx=10)
+        ttk.Button(si, text="重启代理", command=self._restart_proxy).pack(side="left", padx=8)
+        tk.Label(si, text="改完配置后代理需要重启才生效",
+                 bg=SURFACE, fg=MUTED, font=FONT_SM).pack(side="left", padx=(10, 0))
+
+    # ---------------- 载入
+    def _load_all(self):
+        self._loading = True
+        old = load_claude_settings()
+        env = old.get("env") or {}
+        self.c_base.set(env.get("ANTHROPIC_BASE_URL", ""))
+        self.c_key.set(env.get("ANTHROPIC_AUTH_TOKEN", ""))
+        self.c_model.set(env.get("ANTHROPIC_MODEL", ""))
+        self.c_opus.set(env.get("ANTHROPIC_DEFAULT_OPUS_MODEL", ""))
+        self.c_sonnet.set(env.get("ANTHROPIC_DEFAULT_SONNET_MODEL", ""))
+        self.c_haiku.set(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", ""))
+
+        self.providers, self.unknown_cfg, default_alias = load_proxy_providers()
+        self.current = None
+        self._refresh_tree()
+        aliases = self._all_aliases()
+        self.p_default["values"] = aliases
+        if default_alias in aliases:
+            self.p_default.set(default_alias)
+        elif aliases:
+            self.p_default.set(aliases[0])
+        if self.providers:
+            self.tree.selection_set(self.tree.get_children()[0])
+        self._loading = False
+        msg = f"已载入：{len(self.providers)} 个服务商 / {len(aliases)} 个模型"
+        if self.unknown_cfg:
+            msg += f"（配置里有 {len(self.unknown_cfg)} 行无法识别，保存前会提示）"
+        self._status(msg)
+
+    def _refresh_tree(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, p in enumerate(self.providers):
+            host = p["base"].replace("https://", "").replace("http://", "").rstrip("/v1").rstrip("/")
+            self.tree.insert("", "end", iid=str(i),
+                             values=(p["prefix"] or "（无）", host, len(p["models"])))
+
+    def _all_aliases(self):
+        out = []
+        for p in self.providers:
+            for m in p["models"]:
+                a = alias_of(m, p["prefix"])
+                if a not in out:
+                    out.append(a)
+        return out
+
+    # ---------------- 列表交互
+    def _on_select(self, _evt=None):
+        if self._loading:
+            return
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if self.current is not None and self.current != idx:
+            self._apply_editor(silent=True)
+        self.current = idx
+        p = self.providers[idx]
+        self._loading = True
+        self.p_prefix.set(p["prefix"])
+        self.p_base.set(p["base"])
+        self.p_key.set(p["key"])
+        self.p_models.delete("1.0", "end")
+        self.p_models.insert("1.0", "\n".join(p["models"]))
+        self._loading = False
+
+    def _apply_editor(self, silent=False):
+        if self.current is None:
+            if not silent:
+                messagebox.showinfo("提示", "先在左边选一个服务商")
+            return
+        p = self.providers[self.current]
+        p["prefix"] = self.p_prefix.get().strip().strip("-")
+        p["base"] = self.p_base.get().strip()
+        p["key"] = self.p_key.get().strip()
+        models = []
+        for line in self.p_models.get("1.0", "end").replace(",", "\n").splitlines():
+            m = line.strip()
+            if m and m not in models:
+                models.append(m)
+        p["models"] = models
+        self._refresh_tree()
+        if not silent:
+            self.tree.selection_set(str(self.current))
+            self._status("已更新当前服务商（记得点【保存全部】写入文件）")
+
+    def _add_provider(self):
+        self._apply_editor(silent=True)
+        self.providers.append({"prefix": "", "base": "", "key": "", "models": []})
+        self._refresh_tree()
+        idx = len(self.providers) - 1
+        self.tree.selection_set(str(idx))
+        self.current = None
+        self._on_select()
+
+    def _del_provider(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        name = self.providers[idx]["base"] or "（空）"
+        if not messagebox.askyesno("确认删除", f"删除服务商：\n{name}\n\n（不会立刻写文件，保存后才生效）"):
+            return
+        self.providers.pop(idx)
+        self.current = None
+        self._refresh_tree()
+        kids = self.tree.get_children()
+        if kids:
+            self.tree.selection_set(kids[0])
+            self._on_select()
+
+    # ---------------- 测试
+    def _test_claude(self):
+        base, key, model = self.c_base.get().strip(), self.c_key.get().strip(), self.c_model.get().strip()
+        if not (base and key and model):
+            self.c_msg.config(text="请先填地址、Key、模型", foreground=BAD)
+            return
+        self.c_msg.config(text="测试中…", foreground=MUTED)
+        url = norm_url(base, "messages")
+        payload = {"model": model, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "只回复两个字：在线"}]}
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+
+        def w():
+            self.q.put(("claude",) + http_post(url, headers, payload))
+        threading.Thread(target=w, daemon=True).start()
+
+    def _test_provider(self):
+        self._apply_editor(silent=True)
+        if self.current is None:
+            return
+        p = self.providers[self.current]
+        models = p["models"]
+        if not (p["base"] and p["key"] and models):
+            self.p_msg.config(text="请先填地址、Key、模型", foreground=BAD)
+            return
+        self.p_msg.config(text="测试中…", foreground=MUTED)
+        model = self.p_default.get() if self.p_default.get().endswith(models[0]) else models[0]
+        model = next((m for m in models if alias_of(m, p["prefix"]) == self.p_default.get()), models[0])
+        url = norm_url(p["base"], "chat/completions")
+        payload = {"model": model, "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "只回复两个字：在线"}]}
+        headers = {"Authorization": f"Bearer {p['key']}", "content-type": "application/json"}
+
+        def w():
+            self.q.put(("provider",) + http_post(url, headers, payload))
+        threading.Thread(target=w, daemon=True).start()
+
+    def _fetch_models(self):
+        self._apply_editor(silent=True)
+        if self.current is None:
+            return
+        p = self.providers[self.current]
+        if not (p["base"] and p["key"]):
+            self.p_msg.config(text="请先填地址和 Key", foreground=BAD)
+            return
+        self.p_msg.config(text="拉取中…", foreground=MUTED)
+        url = norm_url(p["base"], "models")
+        headers = {"Authorization": f"Bearer {p['key']}", "x-api-key": p["key"]}
+
+        def w():
+            self.q.put(("models",) + http_get(url, headers))
+        threading.Thread(target=w, daemon=True).start()
+
+    def _drain(self):
+        try:
+            while True:
+                kind, code, body = self.q.get_nowait()
+                ok = code == 200
+                if kind == "models":
+                    if ok:
+                        try:
+                            ids = [x.get("id") for x in json.loads(body).get("data", []) if isinstance(x, dict)]
+                            ids = [i for i in ids if i]
+                            if ids:
+                                self.p_models.delete("1.0", "end")
+                                self.p_models.insert("1.0", "\n".join(ids))
+                                self._apply_editor(silent=True)
+                                self.p_msg.config(text=f"拉到 {len(ids)} 个模型", foreground=GOOD)
+                                continue
+                        except Exception:
+                            pass
+                    self.p_msg.config(text=f"失败 HTTP {code}：{body[:90]}", foreground=BAD)
+                    continue
+                text = extract_text(body)
+                label = self.c_msg if kind == "claude" else self.p_msg
+                label.config(text=("✓ 正常：" + text[:36]) if ok else f"✗ HTTP {code}：{text[:90]}",
+                             foreground=GOOD if ok else BAD)
+        except queue.Empty:
+            pass
+        self.after(150, self._drain)
+
+    # ---------------- 保存
+    def _save_all(self):
+        if self.unknown_cfg:
+            messagebox.showerror(
+                "无法保存",
+                "config.yaml 里存在本程序不认识的配置行，为避免覆盖，已停止保存：\n\n"
+                + "\n".join(self.unknown_cfg[:8])
+                + "\n\n请先手工处理这些行，或把它们删掉再保存。")
+            return
+        try:
+            self._save_claude()
+            self._save_proxy()
+        except Exception as e:
+            messagebox.showerror("保存失败", str(e))
+            self._status("保存失败：" + str(e))
+            return
+        restarted = self._restart_proxy(quiet=True)
+        tip = "\n\n代理已重启，新配置立即生效。" if restarted else "\n\n（没能自动重启代理，请点【重启代理】）"
+        messagebox.showinfo("已保存", "两份配置都写好了。" + tip + "\n\n新开的 claude / claude-gpt 会话使用新设置。")
+        self._status("已保存 · " + self._time())
+
+    def _save_claude(self):
+        base, key, model = self.c_base.get().strip(), self.c_key.get().strip(), self.c_model.get().strip()
+        if not (base and key and model):
+            raise ValueError("Claude 模式：地址 / Key / 默认模型 都不能为空")
+        if not base.lower().startswith("http"):
+            raise ValueError("Claude 模式：地址要以 http:// 或 https:// 开头")
+        data = build_claude_settings(load_claude_settings(), base, key, model,
+                                     self.c_opus.get(), self.c_sonnet.get(), self.c_haiku.get())
+        CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+        CLAUDE_SETTINGS.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def _save_proxy(self):
+        self._apply_editor(silent=True)
+        providers = [p for p in self.providers if p["models"] and p["base"] and p["key"]]
+        if not providers:
+            raise ValueError("OpenAI 模式：至少要有一个填完整的服务商（地址 + Key + 模型）")
+        bad = []
+        for p in providers:
+            for v in [p["prefix"], p["base"], p["key"]] + p["models"]:
+                if not v.isascii():
+                    bad.append(v)
+        if bad:
+            raise ValueError("该模式的配置必须是纯英文（LiteLLM 只认 ASCII）：\n" + "\n".join(bad[:6]))
+
+        default_alias = self.p_default.get().strip()
+        aliases = self._all_aliases()
+        if default_alias not in aliases:
+            default_alias = aliases[0] if aliases else ""
+        if not default_alias:
+            raise ValueError("没有可用模型别名，请先填写模型")
+
+        PROXY_DIR.mkdir(parents=True, exist_ok=True)
+        PROXY_CONFIG.write_text(build_proxy_yaml(providers, default_alias), encoding="ascii")
+        old = {}
+        if PROXY_SETTINGS.exists():
+            try:
+                old = json.loads(PROXY_SETTINGS.read_text(encoding="utf-8"))
+            except Exception:
+                old = {}
+        PROXY_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+        PROXY_SETTINGS.write_text(
+            json.dumps(build_proxy_settings(old, default_alias), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+
+    # ---------------- 代理进程控制
+    def _restart_proxy(self, quiet=False):
+        """杀掉旧代理并按新配置重开，使改动生效。"""
+        exe = str(PROXY_DIR / ".venv" / "Scripts" / "litellm.exe")
+        if not Path(exe).exists():
+            if not quiet:
+                messagebox.showerror("找不到代理", f"没找到：\n{exe}")
+            return False
+        subprocess.run(["taskkill", "/IM", "litellm.exe", "/F"],
+                       capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            subprocess.Popen(
+                ["cmd", "/c", "start", "ClaudeProxy", "/min", exe,
+                 "--config", str(PROXY_CONFIG), "--host", "127.0.0.1", "--port", "4000"],
+                creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception as e:
+            if not quiet:
+                messagebox.showerror("启动代理失败", str(e))
+            return False
+        self._status("代理已重启，新配置生效（首个请求可能稍慢）")
+        return True
+
+    # ---------------- 杂项
+    def _launch(self, cmd):
+        try:
+            subprocess.Popen(["cmd", "/k", cmd], creationflags=subprocess.CREATE_NEW_CONSOLE)
+            self._status(f"已在新的控制台窗口启动 {cmd}")
+        except Exception as e:
+            messagebox.showerror("启动失败", str(e))
+
+    def _time(self):
+        import datetime
+        return datetime.datetime.now().strftime("%H:%M:%S")
+
+    def _status(self, msg):
+        if "失败" in msg or "错误" in msg:
+            color, dot, label = BAD, BAD, "异常"
+        elif "无法识别" in msg:
+            color, dot, label = WARN, WARN, "需注意"
+        elif any(k in msg for k in ("已保存", "已重启", "已更新", "启动")):
+            color, dot, label = TEXT, GOOD, "已就绪"
+        else:
+            color, dot, label = MUTED, GOOD, "已就绪"
+        self.status.config(text=msg, fg=color)
+        self.dot.config(fg=dot)
+        self.head_status.config(text="● " + label, fg=dot)
+
+if __name__ == "__main__":
+    if "--smoke" in sys.argv:
+        a = App()
+        a.update()
+        print(f"SMOKE_OK size={a.winfo_width()}x{a.winfo_height()} providers={len(a.providers)}")
+        a.destroy()
+    else:
+        App().mainloop()

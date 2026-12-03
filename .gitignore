@@ -1,0 +1,25 @@
+# ==== 含密钥 / 隐私，绝不提交 ====
+/config.yaml
+/cfg/settings.json
+/cfg/.claude.json
+/cfg/history.jsonl
+/cfg/.last-cleanup
+/cfg/backups/
+/cfg/file-history/
+/.claude/
+
+# ==== 备份、临时、构建产物 ====
+*.bak
+*.bak.*
+*.pre_gui
+*.pyc
+__pycache__/
+.venv/
+venv/
+*.log
+_ui_*.png
+Thumbs.db
+desktop.ini
+
+# ==== 运行期生成（示例在 examples/） ====
+/test_*
